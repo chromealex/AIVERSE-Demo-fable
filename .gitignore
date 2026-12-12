@@ -1,0 +1,7 @@
+.deps/
+build/
+*.pyc
+__pycache__/
+.DS_Store
+site/
+content/

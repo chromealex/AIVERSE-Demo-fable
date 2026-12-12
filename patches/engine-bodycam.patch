@@ -1,0 +1,246 @@
+diff --git a/apps/renderbench/Bench.h b/apps/renderbench/Bench.h
+index 886ff789..0f80cfc8 100644
+--- a/apps/renderbench/Bench.h
++++ b/apps/renderbench/Bench.h
+@@ -453,6 +453,10 @@ struct Bench {
+ #else
+         requestedGraphicsTier=platform::isTouchDevice()?0:options.profile=="low"?0:2;
+ #endif
++        // recipe walk.graphicsTier (0..2) picks the start tier; AIVERSE_WALK_TIER (page ?quality=) overrides it
++        if(config["walk"].has("graphicsTier"))requestedGraphicsTier=std::clamp(int(config["walk"]["graphicsTier"].toDouble(2)),0,2);
++        if(const char* tier=std::getenv("AIVERSE_WALK_TIER");tier&&*tier>='0'&&*tier<='2')requestedGraphicsTier=*tier-'0';
++        walkBar.shown=config["walk"].getBool("controlBar",true);   // false: no on-screen bar (the page owns the UI)
+ #ifdef AIVERSE_MUSEUM_IOS
+         int saved=-1;
+         if(std::ifstream(std::filesystem::path(platform::userDataDir())/"museum-quality.txt")>>saved && saved>=0 && saved<=2)
+diff --git a/apps/renderbench/WalkBodyCam.h b/apps/renderbench/WalkBodyCam.h
+new file mode 100644
+index 00000000..37b65d0a
+--- /dev/null
++++ b/apps/renderbench/WalkBodyCam.h
+@@ -0,0 +1,113 @@
++// Chest-mounted body camera motion for renderbench --walk (presentation only, no simulation state).
++// Recipe: "walk": {"bodycam": {...}} (all keys optional; absent block = the plain first-person look).
++// It turns the steady first-person eye into a worn camera: the view follows the mouse through a short
++// critically damped lag (the torso turns, not a gimbal), the gait drives a vertical dip on every footfall,
++// a lateral sway once per stride and a matching roll, footfalls add a short pitch jolt, landings compress,
++// breathing and small hand-held tremor keep it alive while standing still. Everything is a pure function of
++// the walk state and presentation time, sampled once per rendered frame.
++#pragma once
++#include "engine/render/CameraBehavior.h"
++#include "engine/data/Json.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++
++namespace aiverse::bench {
++struct WalkBodyCam {
++    bool enabled = false;
++    float stride = 0.74f;          // metres per footstep
++    float bob = 0.032f;            // vertical dip per footfall at walk speed (m)
++    float runBob = 1.7f;           // bob/sway multiplier at run speed
++    float sway = 0.022f;           // lateral sway per stride (m)
++    float rollDeg = 1.6f;          // roll with the stride
++    float joltDeg = 0.9f;          // pitch kick at every footfall
++    float breathDeg = 0.35f;       // breathing pitch amplitude
++    float tremorDeg = 0.22f;       // hand-held tremor (yaw/pitch/roll noise)
++    float lag = 0.075f;            // seconds: look follows the mouse through this lag
++    float landDip = 0.09f;         // maximum landing compression (m)
++    float leanDeg = 2.2f;          // roll into strafes / turns
++    float walkSpeed = 3.2f;
++
++    // state
++    double time = 0;
++    float yaw = 0, pitch = 0;      // smoothed look (turns)
++    bool seeded = false;
++    float phase = 0, speed = 0, strafe = 0, turnRate = 0;
++    float land = 0, landVel = 0, fallSpeed = 0;
++    bool wasGrounded = true;
++
++    void configure(const Json& j, float walk) {
++        enabled = j.isObject() && j.getBool("enabled", true);
++        if (const char* e = std::getenv("AIVERSE_BODYCAM"); e && *e == '0') enabled = false;
++        if (!enabled) return;
++        auto num = [&](const char* k, float v) { return float(j[k].toDouble(v)); };
++        stride = std::max(0.2f, num("strideLength", stride));
++        bob = num("bob", bob); runBob = num("runBob", runBob); sway = num("sway", sway);
++        rollDeg = num("rollDegrees", rollDeg); joltDeg = num("joltDegrees", joltDeg);
++        breathDeg = num("breathDegrees", breathDeg); tremorDeg = num("tremorDegrees", tremorDeg);
++        lag = std::max(0.0f, num("lagSeconds", lag)); landDip = num("landDip", landDip);
++        leanDeg = num("leanDegrees", leanDeg);
++        walkSpeed = std::max(0.1f, walk);
++    }
++
++    // Smooth band-limited noise in [-1, 1]: a few incommensurate sines (deterministic, no allocation).
++    static float wobble(double t, float seed) {
++        return float(0.5 * std::sin(t * 1.37 + seed) + 0.3 * std::sin(t * 2.71 + seed * 1.9) +
++                     0.2 * std::sin(t * 5.13 + seed * 3.7));
++    }
++
++    // look: mouse look (turns); eye: interpolated eye position; velocity: character velocity (m/s);
++    // moveX: strafe input [-1,1]; grounded: on the floor; flying: free fly (motion damped).
++    render::Camera apply(const render::CameraLook& look, render::float3 eye, double dt,
++                         render::float3 velocity, float moveX, bool grounded, bool flying) {
++        constexpr float tau = 6.28318530718f, deg = tau / 360.0f;
++        dt = std::clamp(dt, 0.0, 0.1);
++        time += dt;
++        if (!seeded) { yaw = look.yaw; pitch = look.pitch; seeded = true; }
++        // critically damped follow of the mouse look
++        const float k = lag > 0 ? float(1.0 - std::exp(-dt / lag)) : 1.0f;
++        float dyaw = std::fmod(look.yaw - yaw + 1.5f, 1.0f) - 0.5f;
++        yaw = std::fmod(yaw + dyaw * k + 1.0f, 1.0f);
++        pitch += (look.pitch - pitch) * k;
++        const float rate = dt > 0 ? float(dyaw * k / dt) : 0.0f;          // turns per second
++        turnRate += (rate - turnRate) * float(1.0 - std::exp(-dt / 0.18));
++
++        const float horizontal = flying ? 0.0f : std::sqrt(velocity.x * velocity.x + velocity.z * velocity.z);
++        speed += (horizontal - speed) * float(1.0 - std::exp(-dt / 0.12));
++        strafe += (moveX - strafe) * float(1.0 - std::exp(-dt / 0.25));
++        if (grounded) phase += float(speed * dt / stride) * (tau * 0.5f);
++        const float gait = std::clamp(speed / walkSpeed, 0.0f, 2.2f);
++        const float walk01 = std::min(1.0f, gait), run = 1.0f + (runBob - 1.0f) * std::clamp(gait - 1.0f, 0.0f, 1.0f);
++
++        // landing compression: a damped spring kicked by the fall speed
++        if (!grounded) fallSpeed = std::max(fallSpeed, -velocity.y);
++        if (grounded && !wasGrounded && fallSpeed > 1.5f) landVel -= std::min(fallSpeed * 0.35f, 3.0f);
++        if (grounded) fallSpeed = 0;
++        wasGrounded = grounded;
++        const float w0 = 14.0f, zeta = 0.55f;
++        landVel += (-w0 * w0 * land - 2 * zeta * w0 * landVel) * float(dt);
++        land = std::clamp(land + landVel * float(dt), -landDip, landDip);
++
++        const float step = 0.5f + 0.5f * std::cos(2 * phase);              // 1 at each footfall
++        const float dip = -bob * run * walk01 * std::pow(step, 1.6f);
++        const float side = std::sin(phase) * sway * run * walk01;
++        const float breath = std::sin(float(time) * tau * 0.23f);
++        const float tremor = tremorDeg * (0.45f + 0.9f * walk01);
++        const float yawOff = (wobble(time * 0.9, 1.3f) * tremor * 0.6f + std::sin(phase) * 0.35f * walk01) * deg;
++        const float pitchOff = (breath * breathDeg + wobble(time * 1.1, 4.1f) * tremor
++                                - joltDeg * walk01 * std::pow(step, 6.0f) + land * 12.0f) * deg;
++        const float roll = (std::sin(phase) * rollDeg * run * walk01 + wobble(time * 0.8, 7.7f) * tremor
++                            - strafe * leanDeg - std::clamp(turnRate * 6.0f, -1.0f, 1.0f) * leanDeg * 0.6f) * deg;
++
++        const float y = yaw * tau, p = pitch * tau;
++        const render::float3 right{-std::cos(y), 0, std::sin(y)};
++        const render::float3 pos = eye + right * side + render::float3{0, dip + land + breath * 0.004f, 0};
++        const render::quat q = render::quat::axisAngle({0, 1, 0}, y + yawOff + tau * 0.5f) *
++                               render::quat::axisAngle({1, 0, 0}, p + pitchOff) *
++                               render::quat::axisAngle({0, 0, 1}, roll);
++        render::Camera cam = look.camera(pos);
++        cam.setPose(pos, q);
++        return cam;
++    }
++};
++}
+diff --git a/apps/renderbench/WalkHost.h b/apps/renderbench/WalkHost.h
+index 78f26dd3..cb00c4ee 100644
+--- a/apps/renderbench/WalkHost.h
++++ b/apps/renderbench/WalkHost.h
+@@ -10,6 +10,7 @@
+ #include "engine/platform/Platform.h"
+ #include "engine/data/Json.h"
+ #include "WalkTree.h"
++#include "WalkBodyCam.h"
+ #ifdef AIVERSE_BENCH_WALK
+ #include "engine/physics/Character.h"
+ #include "engine/physics/Scene.h"
+@@ -19,6 +20,7 @@
+ #include <functional>
+ #include <unordered_map>
+ #include <cstdio>
++#include <cstdlib>
+ #include <memory>
+ #include <stdexcept>
+ #include <string>
+@@ -67,6 +69,8 @@ struct WalkHost {
+     std::vector<render::float3> waypoints; size_t waypoint=0; bool autopilot=false, autopilotDone=false;
+     double sweepLeft=0,sweepTotal=1;float sweepYaw0=0;uint64_t sweepFrames=0;   // AIVERSE_WALK_AUTOPILOT_SWEEP
+     float maxHeight=0; int stuckSteps=0; size_t lastWaypoint=0;
++    WalkBodyCam body;   // walk.bodycam: chest-mounted camera motion (WalkBodyCam.h)
++    float lastMoveX=0;
+     WalkTree tree; // growing/dying tree (WalkTree.h); its controls go into the shared bar (WalkBar.h)
+     std::function<void(platform::Key)> onKeyDown;   // host hook: extra keys (e.g. L = LOD levels view)
+ #ifdef AIVERSE_BENCH_WALK
+@@ -84,7 +88,11 @@ struct WalkHost {
+         throw std::runtime_error("--walk needs renderbench built with the physics library (AIVERSE::physics)");
+ #else
+         auto v3=[](const Json& j,render::float3 f){return j.isArray()&&j.size()==3?render::float3{float(j[0].toDouble()),float(j[1].toDouble()),float(j[2].toDouble())}:f;};
+-        const auto start=v3(settings["start"],{0,0,0});
++        auto start=v3(settings["start"],{0,0,0});
++        float startYaw=float(settings["yawDegrees"].toDouble(0)),startPitch=float(settings["pitchDegrees"].toDouble(0));
++        // AIVERSE_WALK_START="x,y,z[,yawDegrees[,pitchDegrees]]": review/capture viewpoints without editing the recipe
++        if(const char* env=std::getenv("AIVERSE_WALK_START");env&&*env)
++            std::sscanf(env,"%f,%f,%f,%f,%f",&start.x,&start.y,&start.z,&startYaw,&startPitch);
+         eyeHeight=float(settings["eyeHeight"].toDouble(1.65));
+         params.walkSpeed=float(settings["walkSpeed"].toDouble(3.2));
+         params.runSpeed=float(settings["runSpeed"].toDouble(6.5));
+@@ -94,8 +102,8 @@ struct WalkHost {
+         if(!physics::validParams(params))throw std::runtime_error("walk: invalid character parameters");
+         look.settings.fovY=fovYRadians;look.settings.zNear=0.05f;look.settings.zFar=400;
+         look.settings.sensitivity=float(settings["sensitivity"].toDouble(0.00035));
+-        look.yaw=float(settings["yawDegrees"].toDouble(0))/360.0f;
+-        look.pitch=float(settings["pitchDegrees"].toDouble(0))/360.0f;
++        look.yaw=startYaw/360.0f;
++        look.pitch=startPitch/360.0f;
+         physics::SceneConfig config;config.gravity={0,-9.81f,0};
+         world=std::make_unique<physics::Scene>(config);
+         // The physics scene caps one static mesh at 65536 vertices / 131072 triangles, so the collision
+@@ -134,6 +142,7 @@ struct WalkHost {
+         state.position={start.x,start.y,start.z};
+         self=world->createCharacter(params,state.position);
+         flyEye={start.x,start.y+eyeHeight,start.z};previousEye=flyEye;
++        body.configure(settings["bodycam"],params.walkSpeed);
+         for(const auto& w:settings["autopilot"]["waypoints"].items())waypoints.push_back(v3(w,{0,0,0}));
+         enabled=true;
+ #endif
+@@ -207,6 +216,7 @@ struct WalkHost {
+                 look.yaw=std::atan2(w.x-state.position.x,w.z-state.position.z)/kTau;look.pitch=0;mx=0;mz=1;
+             } else {mz=0;autopilotDone=true;}
+         }
++        lastMoveX=mx;
+         const bool run=key(Key::LeftShift)||key(Key::RightShift);
+         accumulator=std::min(accumulator+std::max(0.0,dt),0.25);
+         const float step=1.0f/60.0f;
+@@ -232,6 +242,7 @@ struct WalkHost {
+         const render::float3 current=stepEye();
+         eye=autopilot?current:previousEye+(current-previousEye)*float(std::clamp(accumulator/step,0.0,1.0));
+         maxHeight=std::max(maxHeight,state.position.y);
++        if(body.enabled)return body.apply(look,eye,dt,{state.velocity.x,state.velocity.y,state.velocity.z},lastMoveX,state.grounded,flying);
+ #else
+         (void)dt;
+ #endif
+diff --git a/apps/renderbench/main.cpp b/apps/renderbench/main.cpp
+index 0e34f5bc..87f77e60 100644
+--- a/apps/renderbench/main.cpp
++++ b/apps/renderbench/main.cpp
+@@ -8,6 +8,10 @@ std::string museumBundleScene();
+ void museumMemorySample();
+ #endif
+ #include <chrono>
++#include <string>
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
+ #if defined(AIVERSE_MUSEUM_IOS) || defined(__EMSCRIPTEN__)
+ int aiverseMain(int, char**) {
+ #else
+@@ -32,6 +36,19 @@ int aiverseMain(int argc,char** argv) {
+ #elif defined(__EMSCRIPTEN__)
+         // Bound the full HDR attachment set independently of Retina backing resolution.
+         setenv("AIVERSE_WEB_MAX_PIXELS","1440000",0);
++        // Page query → switches: ?view=x,y,z,yaw,pitch (AIVERSE_WALK_START), ?steady (no body-cam motion), ?quality=0..2
++        if(const char* v=emscripten_run_script_string(
++               "(function(){try{var q=new URLSearchParams(location.search);return (q.get('view')||'')+'|'+(q.has('steady')?'0':'')+'|'+(q.get('quality')||'');}catch(e){return '||';}})()")) {
++            std::string query(v);
++            const char* names[]={"AIVERSE_WALK_START","AIVERSE_BODYCAM","AIVERSE_WALK_TIER"};
++            for(const char* name:names){
++                const auto bar=query.find('|');
++                const std::string value=query.substr(0,bar);
++                if(!value.empty())setenv(name,value.c_str(),1);
++                if(bar==std::string::npos)break;
++                query.erase(0,bar+1);
++            }
++        }
+         const char* args[]={"Museum","--scene","/content/scene.json","--walk","--profile","hdr","--output","/tmp/museum.json"};
+         auto options=aiverse::bench::Options::parse(8,args);
+ #else
