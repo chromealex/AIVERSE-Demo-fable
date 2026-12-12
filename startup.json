@@ -1,0 +1,23 @@
+{
+ "size": 64918345,
+ "parts": [
+  {
+   "path": "data/content-00-35457ad6954a.bin",
+   "offset": 0,
+   "length": 25165824,
+   "integrity": "sha256-NUV61pVKo1oKUvY/hv9rvP3GAJwx/mzqb17ZKMZ7/DE="
+  },
+  {
+   "path": "data/content-01-36b1534510f9.bin",
+   "offset": 25165824,
+   "length": 25165824,
+   "integrity": "sha256-NrFTRRD5fExROaSvUC8yXKlBQgRmO3jE4xK+MpRHHmc="
+  },
+  {
+   "path": "data/content-02-404316080cd1.bin",
+   "offset": 50331648,
+   "length": 14586697,
+   "integrity": "sha256-QEMWCAzRmXV6EUwXGFQqPbdfAYpuPWNDk3FpxntR+zQ="
+  }
+ ]
+}
